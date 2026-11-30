@@ -4,6 +4,7 @@ from typing import Any
 
 from ._c_api import (
     DLDevice,
+    DLDeviceType,
     DLManagedTensor,
     DLManagedTensorVersioned,
     DLPackVersion,
@@ -399,6 +400,10 @@ def _call_dlpack_with_fallbacks(array, stream, max_version, dl_device, copy):
         last_error = None
 
 
+# The stream that means the same as `stream=None` in `__dlpack__`, per device type
+_DEFAULT_STREAM = {DLDeviceType.kDLCUDA: 1, DLDeviceType.kDLROCM: 0}
+
+
 class DLPackArray:
     """
     Take a ctypes pointer to a ``DLManagedTensorVersioned`` and wrap it in a Python
@@ -406,6 +411,14 @@ class DLPackArray:
     passed to other libraries that support DLPack, while ensuring that the pointer is
     only used once and that the underlying memory is freed when the object is garbage
     collected.
+
+    Consumers working on a GPU pass the stream they use to ``__dlpack__`` (for
+    example, ``torch.from_dlpack`` passes ``stream=1`` for CUDA tensors on the default
+    stream). ``DLPackArray`` only holds a pointer and can not synchronize anything, so
+    ``__dlpack__`` accepts ``stream=None`` and the default stream (1 for CUDA, 0 for
+    ROCm), which mean the same thing, and raises a ``BufferError`` for any other stream.
+    The code creating the ``DLManagedTensorVersioned`` must make sure all the work
+    producing the data is finished before the pointer is wrapped in a ``DLPackArray``.
 
     >>> import numpy as np
     >>> import torch
@@ -471,8 +484,14 @@ class DLPackArray:
         if pointer is None:
             raise RuntimeError("can not call __dlpack__ twice on DLPackArray")
 
-        if stream is not None:
-            raise RuntimeError("only `stream=None` is currently supported")
+        # the data behind the pointer has to be ready already, see the class
+        # documentation, so only the streams meaning "no specific stream" are accepted
+        device_type = self._pointer[0].dl_tensor.device.device_type.value
+        if stream is not None and stream != _DEFAULT_STREAM.get(device_type):
+            raise BufferError(
+                "DLPackArray only supports the default stream, "
+                f"got stream={stream!r} for device type {device_type}"
+            )
 
         if dl_device is not None and dl_device != self.__dlpack_device__():
             raise BufferError("device conversion is not supported")
