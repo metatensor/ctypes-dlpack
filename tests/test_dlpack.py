@@ -69,3 +69,58 @@ def test_unconsumed_capsule_runs_deleter(array):
     del capsule
     gc.collect()
     assert len(calls) == 1
+
+
+def dlpack_array_on(device_type):
+    """CPU data labelled as living on ``device_type``, to check the stream handling
+    without a GPU. The data must not be read."""
+    ptr = array_as_dlpack(create_numpy_array(), stream=None, max_version=(1, 0))
+    ptr.contents.dl_tensor.device.device_type = device_type
+    return DLPackArray(ptr)
+
+
+@pytest.mark.parametrize(
+    "device_type, stream",
+    [
+        (DLDeviceType.kDLCPU, None),
+        (DLDeviceType.kDLCUDA, None),
+        (DLDeviceType.kDLCUDA, 1),
+        (DLDeviceType.kDLROCM, None),
+        (DLDeviceType.kDLROCM, 0),
+    ],
+)
+def test_default_stream_is_accepted(device_type, stream):
+    capsule = dlpack_array_on(device_type).__dlpack__(stream=stream)
+    assert type(capsule).__name__ == "PyCapsule"
+
+
+@pytest.mark.parametrize(
+    "device_type, stream",
+    [
+        (DLDeviceType.kDLCPU, 0),
+        (DLDeviceType.kDLCPU, 1),
+        (DLDeviceType.kDLCPU, -1),
+        (DLDeviceType.kDLCUDA, 0),
+        (DLDeviceType.kDLCUDA, 2),
+        (DLDeviceType.kDLCUDA, -1),
+        (DLDeviceType.kDLCUDA, 0x7F3A),
+        (DLDeviceType.kDLROCM, 1),
+        (DLDeviceType.kDLROCM, 0x7F3A),
+        (DLDeviceType.kDLROCM, "default"),
+    ],
+)
+def test_other_streams_are_rejected(device_type, stream):
+    array = dlpack_array_on(device_type)
+    with pytest.raises(BufferError, match="only supports the default stream"):
+        array.__dlpack__(stream=stream)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_torch_cuda_consumer():
+    """``torch.from_dlpack`` passes ``stream=1`` for data on CUDA."""
+    array = torch.rand(5, 3, device="cuda")
+    ptr = array_as_dlpack(array, stream=None, max_version=(1, 0))
+
+    result = torch.from_dlpack(DLPackArray(ptr))
+    assert result.device == array.device
+    assert torch.equal(result, array)
