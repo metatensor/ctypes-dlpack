@@ -407,6 +407,14 @@ class DLPackArray:
     only used once and that the underlying memory is freed when the object is garbage
     collected.
 
+    Consumers working on a GPU pass the stream they use to ``__dlpack__`` (for
+    example, ``torch.from_dlpack`` passes ``stream=1`` for CUDA tensors), asking the
+    producer to make the data ready on this stream. ``DLPackArray`` only holds a
+    pointer and knows nothing about the stream the data was produced on, so it can
+    not synchronize anything: ``stream`` is accepted and ignored. The code creating
+    the ``DLManagedTensorVersioned`` must make sure all the work producing the data
+    is finished before the pointer is wrapped in a ``DLPackArray``.
+
     >>> import numpy as np
     >>> import torch
     >>> # Get the pointer in some way
@@ -471,8 +479,10 @@ class DLPackArray:
         if pointer is None:
             raise RuntimeError("can not call __dlpack__ twice on DLPackArray")
 
-        if stream is not None:
-            raise RuntimeError("only `stream=None` is currently supported")
+        # `stream` is accepted and otherwise unused: the data behind the pointer has
+        # to be ready already, see the class documentation.
+        if stream is not None and not isinstance(stream, int):
+            raise TypeError(f"`stream` must be an integer or None, got {type(stream)}")
 
         if dl_device is not None and dl_device != self.__dlpack_device__():
             raise BufferError("device conversion is not supported")
