@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from ctypes_dlpack import (
+    DLPACK_FLAG_BITMASK_READ_ONLY,
     DLDevice,
     DLDeviceType,
     DLPackArray,
@@ -159,3 +160,26 @@ def test_concurrent_dlpack_exports_once(max_version):
 
         assert len(capsules) == 1
         assert len(errors) == n_threads - 1
+
+
+def test_read_only_requires_versioned_protocol():
+    array = np.arange(12)
+    array.flags.writeable = False
+
+    ptr = array_as_dlpack(array, max_version=(1, 0))
+    assert ptr.contents.flags & DLPACK_FLAG_BITMASK_READ_ONLY
+    dlpack = DLPackArray(ptr)
+
+    # the legacy protocol can not carry the read-only flag
+    message = (
+        "can not export read-only data with the unversioned DLPack protocol, "
+        "pass max_version=\\(1, 0\\) or higher"
+    )
+    for max_version in [None, (0, 8)]:
+        with pytest.raises(BufferError, match=message):
+            dlpack.__dlpack__(max_version=max_version)
+
+    # the failed export did not consume the data
+    result = np.from_dlpack(dlpack)
+    assert not result.flags.writeable
+    assert np.all(result == array)
