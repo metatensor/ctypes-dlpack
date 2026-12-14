@@ -1,5 +1,6 @@
 import ctypes
 import sys
+import threading
 from typing import Any
 
 from ._c_api import (
@@ -424,6 +425,7 @@ class DLPackArray:
         if keepalive is not None:
             _attach_keepalive(pointer, keepalive)
 
+        self._lock = threading.Lock()
         self._pointer = pointer
 
     def __del__(self):
@@ -442,46 +444,59 @@ class DLPackArray:
         dl_device: tuple[int, int] | None = None,
         copy: bool | None = None,
     ):
-        pointer = self._pointer
-        if pointer is None:
-            raise RuntimeError("can not call __dlpack__ twice on DLPackArray")
+        with self._lock:
+            pointer = self._pointer
+            if pointer is None:
+                raise RuntimeError("can not call __dlpack__ twice on DLPackArray")
 
-        # the data behind the pointer has to be ready already, see the class
-        # documentation, so only the streams meaning "no specific stream" are accepted
-        device_type = self._pointer[0].dl_tensor.device.device_type.value
-        if stream is not None and stream != _DEFAULT_STREAM.get(device_type):
-            raise BufferError(
-                "DLPackArray only supports the default stream, "
-                f"got stream={stream!r} for device type {device_type}"
-            )
+            device = pointer[0].dl_tensor.device
+            device_type = device.device_type.value
 
-        if dl_device is not None and dl_device != self.__dlpack_device__():
-            raise BufferError("device conversion is not supported")
+            # the data behind the pointer has to be ready already, see the class
+            # documentation, so only the streams meaning "no specific stream" are
+            # accepted
+            if stream is not None and stream != _DEFAULT_STREAM.get(device_type):
+                raise BufferError(
+                    "DLPackArray only supports the default stream, "
+                    f"got stream={stream!r} for device type {device_type}"
+                )
 
-        if copy is None:
-            copy = False
+            if dl_device is not None and dl_device != (device_type, device.device_id):
+                raise BufferError("device conversion is not supported")
 
-        if copy:
-            raise BufferError("only `copy=False` is supported")
+            if copy is None:
+                copy = False
 
-        if max_version is None or max_version[0] == 0:
-            # The caller only supports the unversioned DLPack protocol (or did
-            # not request a specific version): wrap our versioned tensor into a
-            # legacy ``DLManagedTensor`` capsule.
-            unversioned_ptr = _wrap_versioned_as_unversioned(pointer)
-            result = _make_dlpack_capsule(unversioned_ptr)
-        else:
-            result = _make_dlpack_versioned_capsule(pointer)
+            if copy:
+                raise BufferError("only `copy=False` is supported")
 
-        self._pointer = None
-        return result
+            if max_version is None or max_version[0] == 0:
+                # The caller only supports the unversioned DLPack protocol (or did
+                # not request a specific version): wrap our versioned tensor into a
+                # legacy ``DLManagedTensor`` capsule.
+                unversioned_ptr = _wrap_versioned_as_unversioned(pointer)
+                try:
+                    result = _make_dlpack_capsule(unversioned_ptr)
+                except BaseException:
+                    # only free the wrapper: calling its deleter would also release
+                    # ``pointer``, which is still owned by ``self``
+                    _PyMem_RawFree(ctypes.cast(unversioned_ptr, ctypes.c_void_p))
+                    raise
+            else:
+                result = _make_dlpack_versioned_capsule(pointer)
+
+            self._pointer = None
+            return result
 
     def __dlpack_device__(self):
-        if self._pointer is None:
-            raise RuntimeError("can not query __dlpack_device__ after __dlpack__")
+        # Hold the lock to prevent another thread from exporting (and the consumer
+        # freeing) the data while we read the device.
+        with self._lock:
+            if self._pointer is None:
+                raise RuntimeError("can not query __dlpack_device__ after __dlpack__")
 
-        device = self._pointer[0].dl_tensor.device
-        return (device.device_type.value, device.device_id)
+            device = self._pointer[0].dl_tensor.device
+            return (device.device_type.value, device.device_id)
 
     def __repr__(self):
         if self._pointer is None:

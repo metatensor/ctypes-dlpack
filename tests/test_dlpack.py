@@ -1,5 +1,6 @@
 import ctypes
 import gc
+import threading
 
 import numpy as np
 import pytest
@@ -124,3 +125,37 @@ def test_torch_cuda_consumer():
     result = torch.from_dlpack(DLPackArray(ptr))
     assert result.device == array.device
     assert torch.equal(result, array)
+
+
+def _export(array, max_version, barrier, capsules, errors):
+    barrier.wait()
+    try:
+        capsules.append(array.__dlpack__(max_version=max_version))
+    except RuntimeError as error:
+        errors.append(error)
+
+
+@pytest.mark.parametrize("max_version", [None, (1, 0)])
+def test_concurrent_dlpack_exports_once(max_version):
+    """Only one of the threads calling ``__dlpack__`` concurrently gets the data,
+    the others get an error."""
+    n_threads = 8
+    for _ in range(50):
+        array = DLPackArray(array_as_dlpack(create_numpy_array(), max_version=(1, 0)))
+        barrier = threading.Barrier(n_threads)
+        capsules = []
+        errors = []
+
+        threads = [
+            threading.Thread(
+                target=_export, args=(array, max_version, barrier, capsules, errors)
+            )
+            for _ in range(n_threads)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert len(capsules) == 1
+        assert len(errors) == n_threads - 1
