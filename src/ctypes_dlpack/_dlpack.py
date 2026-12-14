@@ -12,39 +12,39 @@ from ._c_api import (
 )
 
 
-PYTHON_API = ctypes.pythonapi
+_PyCapsule_New = ctypes.PYFUNCTYPE(
+    ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
+)(("PyCapsule_New", ctypes.pythonapi))
 
-# Configure Python C-API entry points once, then reuse them from hot paths.
-PYTHON_API.PyCapsule_GetPointer.restype = ctypes.c_void_p
-PYTHON_API.PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_GetPointer = ctypes.PYFUNCTYPE(
+    ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p
+)(("PyCapsule_GetPointer", ctypes.pythonapi))
 
-PYTHON_API.PyCapsule_SetName.restype = ctypes.c_int
-PYTHON_API.PyCapsule_SetName.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_SetName = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object, ctypes.c_char_p)(
+    ("PyCapsule_SetName", ctypes.pythonapi)
+)
 
-PYTHON_API.PyCapsule_GetName.restype = ctypes.c_char_p
-PYTHON_API.PyCapsule_GetName.argtypes = [ctypes.py_object]
+_PyCapsule_GetName = ctypes.PYFUNCTYPE(ctypes.c_char_p, ctypes.py_object)(
+    ("PyCapsule_GetName", ctypes.pythonapi)
+)
 
-PYTHON_API.PyMem_RawMalloc.restype = ctypes.c_void_p
-PYTHON_API.PyMem_RawMalloc.argtypes = [ctypes.c_size_t]
+_PyCapsule_GetName_c_void_p = ctypes.PYFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)(
+    ("PyCapsule_GetName", ctypes.pythonapi)
+)
 
-PYTHON_API.PyMem_RawFree.restype = None
-PYTHON_API.PyMem_RawFree.argtypes = [ctypes.c_void_p]
+_PyCapsule_GetPointer_c_void_p = ctypes.PYFUNCTYPE(
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p
+)(("PyCapsule_GetPointer", ctypes.pythonapi))
 
-PYTHON_API.PyCapsule_New.restype = ctypes.py_object
-PYTHON_API.PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+_PyMem_RawMalloc = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_size_t)(
+    ("PyMem_RawMalloc", ctypes.pythonapi)
+)
 
-PYTHON_API.PyErr_Fetch.restype = None
-PYTHON_API.PyErr_Fetch.argtypes = [
-    ctypes.POINTER(ctypes.py_object),
-    ctypes.POINTER(ctypes.py_object),
-    ctypes.POINTER(ctypes.py_object),
-]
+_PyMem_RawFree = ctypes.PYFUNCTYPE(None, ctypes.c_void_p)(
+    ("PyMem_RawFree", ctypes.pythonapi)
+)
 
-PYTHON_API.PyErr_Clear.restype = None
-PYTHON_API.PyErr_Clear.argtypes = []
-
-PYTHON_API.Py_IncRef.restype = None
-PYTHON_API.Py_IncRef.argtypes = [ctypes.py_object]
+_Py_IncRef = ctypes.PYFUNCTYPE(None, ctypes.py_object)(("Py_IncRef", ctypes.pythonapi))
 
 
 def _immortal(callback):
@@ -59,36 +59,8 @@ def _immortal(callback):
     default argument, since module globals may already be cleared) and return early
     during shutdown, as they can not rely on module globals in this case.
     """
-    PYTHON_API.Py_IncRef(callback)
+    _Py_IncRef(callback)
     return callback
-
-
-def _fetch_pyerr():
-    """Detach and return the current C-API exception instance, or ``None``.
-
-    ``PyErr_Fetch`` clears the thread-local exception state, so the caller is free to
-    raise a fresh exception without CPython discarding the original one.
-    """
-    etype = ctypes.py_object()
-    evalue = ctypes.py_object()
-    etb = ctypes.py_object()
-    PYTHON_API.PyErr_Fetch(ctypes.byref(etype), ctypes.byref(evalue), ctypes.byref(etb))
-    return evalue.value or None
-
-
-# ``PyCapsule_GetName``/``PyCapsule_GetPointer`` re-bound with a raw ``c_void_p``
-# argument. These are needed from inside ``_versioned_capsule_destructor``:
-# CPython invokes the destructor during ``PyCapsule dealloc`` while the capsule
-# refcount is already 0, so the argument cannot be passed as ``py_object``
-# (which would INCREF then DECREF back to 0, recursively re-triggering
-# ``dealloc``). The raw pointer is obtained from the cached symbol address.
-_PyCapsule_GetName_c_void_p = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)(
-    ctypes.cast(PYTHON_API.PyCapsule_GetName, ctypes.c_void_p).value
-)
-
-_PyCapsule_GetPointer_c_void_p = ctypes.CFUNCTYPE(
-    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p
-)(ctypes.cast(PYTHON_API.PyCapsule_GetPointer, ctypes.c_void_p).value)
 
 
 DLPACK_VERSIONED_NAME = b"dltensor_versioned"
@@ -118,14 +90,9 @@ def _versioned_capsule_destructor(capsule_ptr, _is_finalizing=sys.is_finalizing)
 
     name = _PyCapsule_GetName_c_void_p(capsule_ptr)
     if name != DLPACK_VERSIONED_NAME:
-        # Clear any C-API exception (e.g. set by ``GetName`` on failure)
-        PYTHON_API.PyErr_Clear()
         return
 
     ptr = _PyCapsule_GetPointer_c_void_p(capsule_ptr, DLPACK_VERSIONED_NAME)
-    if not ptr:
-        PYTHON_API.PyErr_Clear()
-        return
 
     versioned_ptr = ctypes.cast(ptr, ctypes.POINTER(DLManagedTensorVersioned))
     versioned = versioned_ptr.contents
@@ -154,14 +121,9 @@ def _unversioned_capsule_destructor(capsule_ptr, _is_finalizing=sys.is_finalizin
 
     name = _PyCapsule_GetName_c_void_p(capsule_ptr)
     if name != DLPACK_NAME:
-        # Clear any C-API exception (see ``_versioned_capsule_destructor``).
-        PYTHON_API.PyErr_Clear()
         return
 
     ptr = _PyCapsule_GetPointer_c_void_p(capsule_ptr, DLPACK_NAME)
-    if not ptr:
-        PYTHON_API.PyErr_Clear()
-        return
 
     unversioned_ptr = ctypes.cast(ptr, ctypes.POINTER(DLManagedTensor))
     unversioned = unversioned_ptr.contents
@@ -192,7 +154,7 @@ def _versioned_wrapper_deleter(versioned_ptr, _is_finalizing=sys.is_finalizing):
     if original_ptr and original_ptr.contents.deleter:
         original_ptr.contents.deleter(original_ptr)
 
-    PYTHON_API.PyMem_RawFree(ctypes.cast(versioned_ptr, ctypes.c_void_p))
+    _PyMem_RawFree(ctypes.cast(versioned_ptr, ctypes.c_void_p))
 
 
 @_immortal
@@ -213,13 +175,13 @@ def _unversioned_wrapper_deleter(unversioned_ptr, _is_finalizing=sys.is_finalizi
     if original_ptr and original_ptr.contents.deleter:
         original_ptr.contents.deleter(original_ptr)
 
-    PYTHON_API.PyMem_RawFree(ctypes.cast(unversioned_ptr, ctypes.c_void_p))
+    _PyMem_RawFree(ctypes.cast(unversioned_ptr, ctypes.c_void_p))
 
 
 def _wrap_unversioned_as_versioned(unversioned_ptr):
     """Wrap a legacy DLManagedTensor pointer in a versioned allocation."""
     versioned_size = ctypes.sizeof(DLManagedTensorVersioned)
-    versioned_mem = PYTHON_API.PyMem_RawMalloc(versioned_size)
+    versioned_mem = _PyMem_RawMalloc(versioned_size)
     if not versioned_mem:
         raise MemoryError("failed to allocate DLManagedTensorVersioned")
 
@@ -246,7 +208,7 @@ def _wrap_unversioned_as_versioned(unversioned_ptr):
 
         return versioned_ptr
     except BaseException:
-        PYTHON_API.PyMem_RawFree(versioned_mem)
+        _PyMem_RawFree(versioned_mem)
         raise
 
 
@@ -258,7 +220,7 @@ def _wrap_versioned_as_unversioned(versioned_ptr):
     version of ``0``).
     """
     unversioned_size = ctypes.sizeof(DLManagedTensor)
-    unversioned_mem = PYTHON_API.PyMem_RawMalloc(unversioned_size)
+    unversioned_mem = _PyMem_RawMalloc(unversioned_size)
     if not unversioned_mem:
         raise MemoryError("failed to allocate DLManagedTensor")
 
@@ -279,7 +241,7 @@ def _wrap_versioned_as_unversioned(versioned_ptr):
 
         return unversioned_ptr
     except BaseException:
-        PYTHON_API.PyMem_RawFree(unversioned_mem)
+        _PyMem_RawFree(unversioned_mem)
         raise
 
 
@@ -350,7 +312,7 @@ def _make_dlpack_versioned_capsule(dl_managed_versioned_ptr):
         raise ValueError("DLManagedTensorVersioned pointer is null")
 
     destructor = ctypes.cast(_VERSIONED_CAPSULE_DESTRUCTOR_C, ctypes.c_void_p)
-    return PYTHON_API.PyCapsule_New(ptr_value, DLPACK_VERSIONED_NAME, destructor)
+    return _PyCapsule_New(ptr_value, DLPACK_VERSIONED_NAME, destructor)
 
 
 def _make_dlpack_capsule(dl_managed_ptr):
@@ -359,7 +321,7 @@ def _make_dlpack_capsule(dl_managed_ptr):
         raise ValueError("DLManagedTensor pointer is null")
 
     destructor = ctypes.cast(_UNVERSIONED_CAPSULE_DESTRUCTOR_C, ctypes.c_void_p)
-    return PYTHON_API.PyCapsule_New(ptr_value, DLPACK_NAME, destructor)
+    return _PyCapsule_New(ptr_value, DLPACK_NAME, destructor)
 
 
 def _call_dlpack_with_fallbacks(array, stream, max_version, dl_device, copy):
@@ -606,42 +568,24 @@ def array_as_dlpack(
         dl_device_tuple,
         copy,
     )
-    capsule_name = PYTHON_API.PyCapsule_GetName(capsule)
+    capsule_name = _PyCapsule_GetName(capsule)
 
     if capsule_name == DLPACK_VERSIONED_NAME:
-        pointer = PYTHON_API.PyCapsule_GetPointer(capsule, DLPACK_VERSIONED_NAME)
-        if not pointer:
-            err = _fetch_pyerr()
-            raise RuntimeError("failed to get pointer from versioned capsule") from err
-
+        pointer = _PyCapsule_GetPointer(capsule, DLPACK_VERSIONED_NAME)
         result = ctypes.cast(pointer, ctypes.POINTER(DLManagedTensorVersioned))
-
-        status = PYTHON_API.PyCapsule_SetName(capsule, USED_DLPACK_VERSIONED_NAME)
-        if status != 0:
-            err = _fetch_pyerr()
-            raise RuntimeError("failed to mark versioned capsule as used") from err
+        _PyCapsule_SetName(capsule, USED_DLPACK_VERSIONED_NAME)
 
     elif capsule_name == DLPACK_NAME:
-        pointer = PYTHON_API.PyCapsule_GetPointer(capsule, DLPACK_NAME)
-        if not pointer:
-            err = _fetch_pyerr()
-            raise RuntimeError("failed to get pointer from legacy capsule") from err
-
+        pointer = _PyCapsule_GetPointer(capsule, DLPACK_NAME)
         unversioned_ptr = ctypes.cast(pointer, ctypes.POINTER(DLManagedTensor))
         result = _wrap_unversioned_as_versioned(unversioned_ptr)
 
         # Only disown the capsule once ``result`` is fully built; if SetName ran
         # earlier and any subsequent step raised, the capsule destructor would
         # see the ``used_`` name and skip the deleter, leaking the source tensor.
-        status = PYTHON_API.PyCapsule_SetName(capsule, USED_DLPACK_NAME)
-        if status != 0:
-            err = _fetch_pyerr()
-            raise RuntimeError("failed to mark legacy capsule as used") from err
+        _PyCapsule_SetName(capsule, USED_DLPACK_NAME)
     else:
-        # Unexpected capsule name. If ``GetName`` itself failed (returned NULL)
-        # it set a C-API exception which we clear here; otherwise there is
-        # nothing to clear.
-        PYTHON_API.PyErr_Clear()
+        # unexpected capsule name, ``capsule_name`` is ``None`` for unnamed capsules
         name = capsule_name.decode() if capsule_name else "NULL"
         raise RuntimeError(
             f"unexpected capsule name: {name}; expected 'dltensor' "
