@@ -125,21 +125,21 @@ DLPackManagedTensorAllocator = ctypes.CFUNCTYPE(
 )
 
 
-DLPackManagedTensorFromPyObjectNoSync = ctypes.CFUNCTYPE(
+DLPackManagedTensorFromPyObjectNoSync = ctypes.PYFUNCTYPE(
     ctypes.c_int,
     ctypes.c_void_p,
     ctypes.POINTER(ctypes.POINTER(DLManagedTensorVersioned)),
 )
 
 
-DLPackDLTensorFromPyObjectNoSync = ctypes.CFUNCTYPE(
+DLPackDLTensorFromPyObjectNoSync = ctypes.PYFUNCTYPE(
     ctypes.c_int,
     ctypes.c_void_p,
     ctypes.POINTER(DLTensor),
 )
 
 
-DLPackCurrentWorkStream = ctypes.CFUNCTYPE(
+DLPackCurrentWorkStream = ctypes.PYFUNCTYPE(
     ctypes.c_int,
     DLDeviceType,
     ctypes.c_int32,
@@ -147,7 +147,7 @@ DLPackCurrentWorkStream = ctypes.CFUNCTYPE(
 )
 
 
-DLPackManagedTensorToPyObjectNoSync = ctypes.CFUNCTYPE(
+DLPackManagedTensorToPyObjectNoSync = ctypes.PYFUNCTYPE(
     ctypes.c_int,
     ctypes.POINTER(DLManagedTensorVersioned),
     ctypes.POINTER(ctypes.c_void_p),

@@ -44,22 +44,22 @@ Callback types
    See the documentation for the C callback: :external+dlpack:c:type:`DLPackManagedTensorAllocator`.
 
 .. py:data:: ctypes_dlpack.DLPackManagedTensorFromPyObjectNoSync
-   :type: ctypes.CFUNCTYPE
+   :type: ctypes.PYFUNCTYPE
 
    See the documentation for the C callback: :external+dlpack:c:type:`DLPackManagedTensorFromPyObjectNoSync`.
 
 .. py:data:: ctypes_dlpack.DLPackDLTensorFromPyObjectNoSync
-   :type: ctypes.CFUNCTYPE
+   :type: ctypes.PYFUNCTYPE
 
    See the documentation for the C callback: :external+dlpack:c:type:`DLPackDLTensorFromPyObjectNoSync`.
 
 .. py:data:: ctypes_dlpack.DLPackCurrentWorkStream
-   :type: ctypes.CFUNCTYPE
+   :type: ctypes.PYFUNCTYPE
 
    See the documentation for the C callback: :external+dlpack:c:type:`DLPackCurrentWorkStream`.
 
 .. py:data:: ctypes_dlpack.DLPackManagedTensorToPyObjectNoSync
-   :type: ctypes.CFUNCTYPE
+   :type: ctypes.PYFUNCTYPE
 
    See the documentation for the C callback: :external+dlpack:c:type:`DLPackManagedTensorToPyObjectNoSync`.
 

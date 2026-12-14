@@ -20,6 +20,18 @@ HEADER_TEMPLATE = (
 OUTPUT_PATH = ROOT / "src" / "ctypes_dlpack" / "_c_api.py"
 REFERENCE_PATH = ROOT / "docs" / "src" / "c-api.rst"
 
+# Function that must be called with the GIL held, since they manipulate Python objects
+# and/or report errors by setting a Python exception.
+#
+# `DLPackManagedTensorAllocator` is intentionally not included: the header says it
+# reports errors through `SetError` to avoid any direct need of the Python API.
+PYTHON_API_TYPEDEFS = {
+    "DLPackManagedTensorFromPyObjectNoSync",
+    "DLPackDLTensorFromPyObjectNoSync",
+    "DLPackManagedTensorToPyObjectNoSync",
+    "DLPackCurrentWorkStream",
+}
+
 
 GENERATOR = c_generator.CGenerator()
 
@@ -317,7 +329,11 @@ def generate_python_module(
             file.write(f"{typedef.name} = {to_ctypes(typedef.typ)}\n")
         else:
             restype, params = signature
-            file.write(f"{typedef.name} = ctypes.CFUNCTYPE(\n")
+            if typedef.name in PYTHON_API_TYPEDEFS:
+                functype = "ctypes.PYFUNCTYPE"
+            else:
+                functype = "ctypes.CFUNCTYPE"
+            file.write(f"{typedef.name} = {functype}(\n")
             file.write(f"    {restype},\n")
             for param in params:
                 file.write(f"    {param},\n")
@@ -358,7 +374,10 @@ The following elements from the C header ``dlpack.h`` are available as
     for typedef in parsed.typedefs:
         ref = _external_c_ref("dlpack", "type", typedef.name)
         file.write(f".. py:data:: ctypes_dlpack.{typedef.name}\n")
-        file.write("   :type: ctypes.CFUNCTYPE\n")
+        if typedef.name in PYTHON_API_TYPEDEFS:
+            file.write("   :type: ctypes.PYFUNCTYPE\n")
+        else:
+            file.write("   :type: ctypes.CFUNCTYPE\n")
         file.write(f"\n   See the documentation for the C callback: {ref}.\n\n")
 
     file.write("Enums\n")
