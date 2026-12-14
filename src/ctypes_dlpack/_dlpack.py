@@ -4,6 +4,7 @@ import threading
 from typing import Any
 
 from ._c_api import (
+    DLPACK_FLAG_BITMASK_READ_ONLY,
     DLDevice,
     DLDeviceType,
     DLManagedTensor,
@@ -474,6 +475,14 @@ class DLPackArray:
                 # The caller only supports the unversioned DLPack protocol (or did
                 # not request a specific version): wrap our versioned tensor into a
                 # legacy ``DLManagedTensor`` capsule.
+                if pointer[0].flags & DLPACK_FLAG_BITMASK_READ_ONLY:
+                    # follow numpy and torch behavior and reject read-only data when the
+                    # consumer does not support the versioned protocol
+                    raise BufferError(
+                        "can not export read-only data with the unversioned DLPack "
+                        "protocol, pass max_version=(1, 0) or higher"
+                    )
+
                 unversioned_ptr = _wrap_versioned_as_unversioned(pointer)
                 try:
                     result = _make_dlpack_capsule(unversioned_ptr)
