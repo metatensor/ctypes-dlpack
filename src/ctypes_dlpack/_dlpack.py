@@ -327,41 +327,37 @@ def _make_dlpack_capsule(dl_managed_ptr):
 
 
 def _call_dlpack_with_fallbacks(array, stream, max_version, dl_device, copy):
-    """Try multiple __dlpack__ signatures for broad compatibility.
+    """Call ``array.__dlpack__``, falling back to the legacy signature if needed.
 
-    This tries both the ``2023.12`` array API signature (with ``max_version``,
-    ``dl_device``, and ``copy`` kwargs), as well as the legacy signature (with only
-    ``stream``). The first signature that does not raise a ``TypeError`` (due to unknown
-    keyword arguments) is used, and the resulting capsule is returned.
+    This first tries the ``2023.12`` array API signature (with ``max_version``,
+    ``dl_device``, and ``copy``). Producers implementing the older ``2021.12``
+    signature (with only ``stream``, e.g. torch < 2.9 and numpy < 2.1) raise a
+    ``TypeError`` for the unknown arguments, and are then called again without them.
+
+    The fallback is only used when dropping the arguments does not change the
+    result: legacy producers never copy, so ``copy=True`` raises instead; and the
+    caller checks the device of the result. ``stream`` is always forwarded, so the
+    producer can synchronize with it.
     """
-    last_error = None
     try:
-        try:
-            return array.__dlpack__(
-                stream=stream,
-                max_version=max_version,
-                dl_device=dl_device,
-                copy=copy,
-            )
-        except TypeError as error:
-            last_error = error
+        return array.__dlpack__(
+            stream=stream,
+            max_version=max_version,
+            dl_device=dl_device,
+            copy=copy,
+        )
+    except TypeError as error:
+        if copy:
+            raise BufferError(
+                "`copy=True` is not supported by this array's `__dlpack__`, "
+                "which does not accept the `copy` argument"
+            ) from error
 
-        try:
-            return array.__dlpack__(stream=stream)
-        except TypeError as error:
-            last_error = error
-
-        try:
-            return array.__dlpack__()
-        except TypeError as error:
-            last_error = error
-
-        raise RuntimeError("__dlpack__ call failed") from last_error
-    finally:
-        # Break the reference cycle ``last_error -> traceback -> this frame ->
-        # last_error``, which would otherwise keep the caller's frame (and all
-        # objects it references) alive until the next garbage collection.
-        last_error = None
+    if stream is None:
+        # same as `stream=None`, and also works for producers without `stream`
+        return array.__dlpack__()
+    else:
+        return array.__dlpack__(stream=stream)
 
 
 # The stream that means the same as `stream=None` in `__dlpack__`, per device type
@@ -531,8 +527,9 @@ def array_as_dlpack(
 
     This function will try to work with older version of the ``__dlpack__`` protocol,
     wrapping the unversioned ``DLManagedTensor`` returned into a
-    ``DLManagedTensorVersioned``. Some arguments might be ignored in this case, since
-    they do not have an equivalent.
+    ``DLManagedTensorVersioned``. In this case, ``max_version``, ``dl_device`` and
+    ``copy`` are not passed to ``__dlpack__``, and ``copy=True`` raises a
+    ``BufferError`` since legacy producers never copy the data.
 
     :param array: any array type that implements the ``__dlpack__`` protocol
     :param stream: the CUDA or ROCm synchronization stream, passed as-is to the

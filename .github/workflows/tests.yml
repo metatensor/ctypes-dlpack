@@ -16,7 +16,7 @@ jobs:
           - os: ubuntu-24.04
             python-version: "3.10"
             torch-pin: "==2.3.*"
-            numpy-pin: "==2.0"
+            numpy-pin: "==2.1.*"
           - os: ubuntu-24.04
             python-version: "3.14"
           - os: macos-15

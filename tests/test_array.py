@@ -4,6 +4,7 @@ import sys
 import textwrap
 
 import numpy as np
+import pytest
 import torch
 
 from ctypes_dlpack import (
@@ -227,3 +228,71 @@ def test_shutdown_with_keepalive_cycle():
     )
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
+
+
+class LegacyProducer:
+    """Array implementing the 2021.12 version of ``__dlpack__``, with only
+    ``stream``, like torch < 2.9 and numpy < 2.1."""
+
+    def __init__(self, array):
+        self.array = array
+        self.streams = []
+
+    def __dlpack__(self, *, stream=None):
+        self.streams.append(stream)
+        return self.array.__dlpack__()
+
+    def __dlpack_device__(self):
+        return self.array.__dlpack_device__()
+
+
+def check_and_release(ptr, expected):
+    assert np.all(np.from_dlpack(DLPackArray(ptr)) == expected)
+
+
+@pytest.mark.parametrize("copy", [None, False])
+def test_legacy_producer(copy):
+    array = np.arange(12)
+    producer = LegacyProducer(array)
+
+    ptr = array_as_dlpack(producer, max_version=(1, 0), dl_device=(1, 0), copy=copy)
+    check_and_release(ptr, array)
+
+    # stream is always forwarded to the producer
+    ptr = array_as_dlpack(producer, max_version=(1, 0), stream=-1, copy=copy)
+    check_and_release(ptr, array)
+
+    assert producer.streams == [None, -1]
+
+
+def test_legacy_producer_copy():
+    producer = LegacyProducer(np.arange(12))
+    with pytest.raises(BufferError, match="`copy=True` is not supported"):
+        array_as_dlpack(producer, max_version=(1, 0), copy=True)
+
+    assert producer.streams == []
+
+
+class NoArgumentsProducer:
+    """Array with a ``__dlpack__`` accepting no arguments at all"""
+
+    def __init__(self, array):
+        self.array = array
+
+    def __dlpack__(self):
+        return self.array.__dlpack__()
+
+    def __dlpack_device__(self):
+        return self.array.__dlpack_device__()
+
+
+def test_no_arguments_producer():
+    array = np.arange(12)
+    producer = NoArgumentsProducer(array)
+
+    ptr = array_as_dlpack(producer, max_version=(1, 0))
+    check_and_release(ptr, array)
+
+    # the stream is never silently dropped
+    with pytest.raises(TypeError):
+        array_as_dlpack(producer, max_version=(1, 0), stream=-1)
