@@ -1,10 +1,12 @@
 import ctypes
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from ._c_api import (
     DLPACK_FLAG_BITMASK_READ_ONLY,
+    DLPACK_MAJOR_VERSION,
+    DLPACK_MINOR_VERSION,
     DLDevice,
     DLDeviceType,
     DLManagedTensor,
@@ -360,25 +362,83 @@ def _call_dlpack_with_fallbacks(array, stream, max_version, dl_device, copy):
         return array.__dlpack__(stream=stream)
 
 
-# The stream that means the same as `stream=None` in `__dlpack__`, per device type
-_DEFAULT_STREAM = {DLDeviceType.kDLCUDA: 1, DLDeviceType.kDLROCM: 0}
+# Streams that are never valid in `__dlpack__`, per device type. Devices without
+# entries in this dict do not have streams, and only accept `stream=None`.
+_INVALID_STREAMS = {
+    DLDeviceType.kDLCUDA: (0,),
+    DLDeviceType.kDLROCM: (1, 2),
+}
+
+
+def _check_versioned_pointer(pointer, name):
+    if not isinstance(pointer, ctypes.POINTER(DLManagedTensorVersioned)):
+        raise TypeError(
+            f"{name} must be a ctypes.POINTER(DLManagedTensorVersioned), "
+            f"got {type(pointer).__name__}"
+        )
+
+    if not pointer:
+        raise ValueError(f"{name} is null")
+
+
+def _pointer_to_capsule(pointer, max_version):
+    """Create a ``PyCapsule`` for ``pointer``, following the DLPack version requested
+    by the consumer in ``max_version``.
+
+    If this function fails, ``pointer`` is still owned by the caller.
+    """
+    if max_version is not None and max_version[0] != 0:
+        return _make_dlpack_versioned_capsule(pointer)
+
+    # The caller only supports the unversioned DLPack protocol (or did not request a
+    # specific version): wrap our versioned tensor into a legacy ``DLManagedTensor``
+    # capsule.
+    if pointer[0].flags & DLPACK_FLAG_BITMASK_READ_ONLY:
+        # follow numpy and torch behavior and reject read-only data when the consumer
+        # does not support the versioned protocol
+        raise BufferError(
+            "can not export read-only data with the unversioned DLPack protocol, "
+            "pass max_version=(1, 0) or higher"
+        )
+
+    unversioned_ptr = _wrap_versioned_as_unversioned(pointer)
+    try:
+        return _make_dlpack_capsule(unversioned_ptr)
+    except BaseException:
+        # only free the wrapper: calling its deleter would also release ``pointer``,
+        # which is still owned by the caller
+        _PyMem_RawFree(ctypes.cast(unversioned_ptr, ctypes.c_void_p))
+        raise
 
 
 class DLPackArray:
     """
-    Take a ctypes pointer to a ``DLManagedTensorVersioned`` and wrap it in a Python
-    object that implements the ``__dlpack__`` protocol. This allows the pointer to be
-    passed to other libraries that support DLPack, while ensuring that the pointer is
-    only used once and that the underlying memory is freed when the object is garbage
+    Python object implementing the ``__dlpack__`` protocol for data only available
+    through a ctypes pointer to a ``DLManagedTensorVersioned``. This allows the data to
+    be passed to other libraries that support DLPack, while ensuring that it is only
+    exported once and that the underlying memory is freed when the object is garbage
     collected.
 
-    Consumers working on a GPU pass the stream they use to ``__dlpack__`` (for
-    example, ``torch.from_dlpack`` passes ``stream=1`` for CUDA tensors on the default
-    stream). ``DLPackArray`` only holds a pointer and can not synchronize anything, so
-    ``__dlpack__`` accepts ``stream=None`` and the default stream (1 for CUDA, 0 for
-    ROCm), which mean the same thing, and raises a ``BufferError`` for any other stream.
-    The code creating the ``DLManagedTensorVersioned`` must make sure all the work
-    producing the data is finished before the pointer is wrapped in a ``DLPackArray``.
+    There are two ways to create a ``DLPackArray``: from an existing pointer (with the
+    constructor), or from a function producing the pointer when the data is exported
+    (with :py:meth:`DLPackArray.from_producer`). They differ in how they handle the
+    ``stream`` given by consumers working on a GPU. For example, ``torch.from_dlpack``
+    passes the current torch stream, which is ``stream=1`` for CUDA tensors on the
+    legacy default stream. The array API standard requires the producer to make sure the
+    data is ready to be used on this stream.
+
+    An existing pointer can not be synchronized with anything, so the code creating it
+    must make sure that the data can be used on any stream: all the work producing the
+    data must be finished on the device (for example after
+    :py:func:`torch.cuda.synchronize`). Work that is only ordered before later work on
+    one stream is not enough, since the consumer might use another stream. In
+    particular, :py:func:`array_as_dlpack` with ``stream=None`` only orders the data
+    before the work on the legacy default stream for CUDA tensors from torch.
+
+    A function producing the pointer receives the ``stream`` given by the consumer, and
+    can forward it to the original data producer (for example with
+    :py:func:`array_as_dlpack`). This orders the data on the consumer stream without
+    having to synchronize the whole device.
 
     >>> import numpy as np
     >>> import torch
@@ -403,27 +463,104 @@ class DLPackArray:
     ):
         """
         :param pointer: pointer to a ``DLManagedTensorVersioned`` to be re-exposed as
-            Python object following the ``__dlpack__`` protocol.
+            Python object following the ``__dlpack__`` protocol. The ``DLPackArray``
+            takes ownership of the pointer. All the work producing the data must be
+            finished, see the class documentation.
         :param keepalive: arbitrary Python object to keep alive as long as the data in
             ``pointer`` is alive, i.e. until the ``DLManagedTensorVersioned`` deleter is
             called. Objects stored in ``keepalive`` are kept alive by a global registry
             which is not visible to the garbage collector, meaning that reference cycles
             going through ``keepalive`` will never be collected.
         """
-        if not isinstance(pointer, ctypes.POINTER(DLManagedTensorVersioned)):
-            raise TypeError(
-                "`pointer` must be a ctypes.POINTER(DLManagedTensorVersioned), "
-                f"got {type(pointer).__name__}"
-            )
-
-        if not pointer:
-            raise ValueError("`pointer` is null")
+        _check_versioned_pointer(pointer, "`pointer`")
 
         if keepalive is not None:
             _attach_keepalive(pointer, keepalive)
 
-        self._lock = threading.Lock()
+        device = pointer[0].dl_tensor.device
+
+        self._lock = threading.RLock()
         self._pointer = pointer
+        self._producer = None
+        self._keepalive = None
+        self._device = (device.device_type.value, device.device_id)
+
+    @classmethod
+    def from_producer(
+        cls,
+        producer: Callable[..., ctypes.POINTER(DLManagedTensorVersioned)],
+        *,
+        device: DLDevice | tuple[int, int],
+        keepalive: Any = None,
+    ) -> "DLPackArray":
+        """
+        Create a ``DLPackArray`` calling ``producer`` to get the data when it is
+        exported with ``__dlpack__``, instead of wrapping an existing pointer.
+
+        ``producer`` is called with the keyword arguments ``stream``, ``max_version``
+        and ``dl_device``, and must return a new pointer to a
+        ``DLManagedTensorVersioned``, which is then owned by the ``DLPackArray``:
+
+        - ``stream`` is the stream given by the consumer, as-is. ``producer`` must make
+          sure the data is ready to be used on this stream, following the array API
+          standard for ``__dlpack__``;
+        - ``max_version`` is the DLPack version supported by the consumer, as a
+          ``(major, minor)`` tuple, capped to the version supported by this library.
+          This is always at least ``(1, 0)``, since ``DLPackArray`` converts the data to
+          the unversioned protocol itself for consumers that need it;
+        - ``dl_device`` is the device requested by the consumer as a ``(device_type,
+          device_id)`` tuple, or ``None`` for the device given to this function.
+
+        ``producer`` should raise ``BufferError`` if it can not fulfill the request. It
+        is not called if the array is never exported, and can be called again if a
+        previous export failed (in which case the pointer it returned in the first call,
+        if any, is released).
+
+        :param producer: function producing the data, see above
+        :param device: the device on which ``producer`` creates the data when
+            ``dl_device`` is ``None``, returned by ``__dlpack_device__``
+        :param keepalive: arbitrary Python object to keep alive as long as the data
+            returned by ``producer`` is alive. Objects stored in ``keepalive`` are kept
+            alive by a global registry which is not visible to the garbage collector,
+            meaning that reference cycles going through ``keepalive`` will never be
+            collected.
+
+        >>> import numpy as np
+        >>> from ctypes_dlpack import array_as_dlpack
+        >>> data = np.arange(12)
+        >>> def producer(*, stream, max_version, dl_device):
+        ...     return array_as_dlpack(
+        ...         data, stream=stream, max_version=max_version, dl_device=dl_device
+        ...     )
+        >>> array = DLPackArray.from_producer(producer, device=(1, 0))
+        >>> np.from_dlpack(array).shape
+        (12,)
+        """
+        if not callable(producer):
+            raise TypeError(
+                f"`producer` must be callable, got {type(producer).__name__}"
+            )
+
+        if isinstance(device, DLDevice):
+            device = (int(device.device_type.value), device.device_id)
+        elif not (
+            isinstance(device, tuple)
+            and len(device) == 2
+            and isinstance(device[0], int)
+            and isinstance(device[1], int)
+        ):
+            raise TypeError(
+                "`device` must be a DLDevice or a 2-tuple of ints, "
+                f"got {type(device).__name__}"
+            )
+
+        self = cls.__new__(cls)
+        self._lock = threading.RLock()
+        self._pointer = None
+        self._producer = producer
+        self._keepalive = keepalive
+        self._device = device
+        return self
 
     def __del__(self):
         pointer = getattr(self, "_pointer", None)
@@ -442,69 +579,105 @@ class DLPackArray:
         copy: bool | None = None,
     ):
         with self._lock:
-            pointer = self._pointer
-            if pointer is None:
+            if self._pointer is None and self._producer is None:
                 raise RuntimeError("can not call __dlpack__ twice on DLPackArray")
 
-            device = pointer[0].dl_tensor.device
-            device_type = device.device_type.value
-
-            # the data behind the pointer has to be ready already, see the class
-            # documentation, so only the streams meaning "no specific stream" are
-            # accepted
-            if stream is not None and stream != _DEFAULT_STREAM.get(device_type):
-                raise BufferError(
-                    "DLPackArray only supports the default stream, "
-                    f"got stream={stream!r} for device type {device_type}"
-                )
-
-            if dl_device is not None and dl_device != (device_type, device.device_id):
-                raise BufferError("device conversion is not supported")
-
-            if copy is None:
-                copy = False
+            assert self._producer is not None or self._pointer is not None
 
             if copy:
                 raise BufferError("only `copy=False` is supported")
 
-            if max_version is None or max_version[0] == 0:
-                # The caller only supports the unversioned DLPack protocol (or did
-                # not request a specific version): wrap our versioned tensor into a
-                # legacy ``DLManagedTensor`` capsule.
-                if pointer[0].flags & DLPACK_FLAG_BITMASK_READ_ONLY:
-                    # follow numpy and torch behavior and reject read-only data when the
-                    # consumer does not support the versioned protocol
-                    raise BufferError(
-                        "can not export read-only data with the unversioned DLPack "
-                        "protocol, pass max_version=(1, 0) or higher"
-                    )
+            if self._producer is None:
+                return self._export_pointer(stream, max_version, dl_device)
 
-                unversioned_ptr = _wrap_versioned_as_unversioned(pointer)
-                try:
-                    result = _make_dlpack_capsule(unversioned_ptr)
-                except BaseException:
-                    # only free the wrapper: calling its deleter would also release
-                    # ``pointer``, which is still owned by ``self``
-                    _PyMem_RawFree(ctypes.cast(unversioned_ptr, ctypes.c_void_p))
-                    raise
-            else:
-                result = _make_dlpack_versioned_capsule(pointer)
+            producer = self._producer
+            # prevent producer from using this DLPackArray recursively
+            self._producer = None
+            try:
+                result = self._export_from_producer(
+                    producer, stream, max_version, dl_device
+                )
+            except BaseException:
+                self._producer = producer
+                raise
 
-            self._pointer = None
+            # the keepalive is now attached to the exported data
+            self._keepalive = None
             return result
 
+    def _export_pointer(self, stream, max_version, dl_device):
+        device_type = self._device[0]
+
+        # The data is already ready to be used on any stream (see the class
+        # documentation), so any valid stream is accepted
+        if stream is not None:
+            if device_type not in _INVALID_STREAMS:
+                raise BufferError(
+                    f"invalid stream={stream!r} for device type {device_type}, "
+                    "only stream=None is supported for devices without streams"
+                )
+
+            if not isinstance(stream, int) or stream in _INVALID_STREAMS[device_type]:
+                raise BufferError(
+                    f"invalid stream={stream!r} for device type {device_type}"
+                )
+
+        if dl_device is not None and tuple(dl_device) != self._device:
+            raise BufferError("device conversion is not supported")
+
+        result = _pointer_to_capsule(self._pointer, max_version)
+        self._pointer = None
+        return result
+
+    def _export_from_producer(self, producer, stream, max_version, dl_device):
+        if max_version is None or max_version[0] == 0:
+            # `_pointer_to_capsule` will convert the data to the unversioned
+            # protocol, request the oldest version with the same layout
+            requested_version = (1, 0)
+        else:
+            requested_version = min(
+                tuple(max_version), (DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION)
+            )
+
+        if dl_device is not None:
+            dl_device = tuple(dl_device)
+
+        pointer = producer(
+            stream=stream,
+            max_version=requested_version,
+            dl_device=dl_device,
+        )
+        _check_versioned_pointer(pointer, "the pointer returned by `producer`")
+
+        try:
+            expected_device = self._device if dl_device is None else dl_device
+            actual_device = pointer[0].dl_tensor.device
+            actual_device = (actual_device.device_type.value, actual_device.device_id)
+            if actual_device != expected_device:
+                raise BufferError(
+                    "DLPack device mismatch in the data returned by `producer`: "
+                    f"expected type={expected_device[0]} id={expected_device[1]}, "
+                    f"got type={actual_device[0]} id={actual_device[1]}"
+                )
+
+            if self._keepalive is not None:
+                _attach_keepalive(pointer, self._keepalive)
+
+            return _pointer_to_capsule(pointer, max_version)
+        except BaseException:
+            if pointer.contents.deleter:
+                pointer.contents.deleter(pointer)
+            raise
+
     def __dlpack_device__(self):
-        # Hold the lock to prevent another thread from exporting (and the consumer
-        # freeing) the data while we read the device.
         with self._lock:
-            if self._pointer is None:
+            if self._pointer is None and self._producer is None:
                 raise RuntimeError("can not query __dlpack_device__ after __dlpack__")
 
-            device = self._pointer[0].dl_tensor.device
-            return (device.device_type.value, device.device_id)
+            return self._device
 
     def __repr__(self):
-        if self._pointer is None:
+        if self._pointer is None and self._producer is None:
             return "<DLPackArray (consumed)>"
 
         return "<DLPackArray>"
@@ -539,7 +712,9 @@ def array_as_dlpack(
         expected by ``__dlpack__``.
     :param dl_device: the DLPack device type. Default is ``None``, meaning the exported
         pointer should be on the same device as ``array``. If this is a ``DLDevice``, it
-        is converted to the 2-tuple expected by ``__dlpack__``.
+        is converted to the 2-tuple expected by ``__dlpack__``. A ``BufferError`` is
+        raised if the data returned by ``array`` is on another device, which can happen
+        for producers that do not support ``dl_device``.
     :param copy: boolean indicating whether or not to copy the input.
     :param keepalive: arbitrary Python object to keep alive as long as the returned
         ``DLManagedTensorVersioned`` is alive, i.e. until its deleter is called. Objects
@@ -619,7 +794,7 @@ def array_as_dlpack(
         if result.contents.deleter:
             result.contents.deleter(result)
 
-        raise ValueError(
+        raise BufferError(
             "DLPack device mismatch: "
             f"expected type={dl_device_tuple[0]} id={dl_device_tuple[1]}, "
             f"got type={actual_device[0]} id={actual_device[1]}"
