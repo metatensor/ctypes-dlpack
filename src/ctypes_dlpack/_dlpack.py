@@ -516,6 +516,17 @@ class DLPackArray:
         previous export failed (in which case the pointer it returned in the first call,
         if any, is released).
 
+        ``producer`` is called when the consumer imports the data, which can be long
+        after the data was produced, and from a different context. Libraries such as
+        torch and CuPy do not record which stream produced an array: when ``stream`` is
+        forwarded to their ``__dlpack__``, they order the work submitted to their
+        *current* stream before the work on ``stream``. If the data was produced on a
+        stream that might not be the current one when ``producer`` is called, then
+        ``producer`` should make this stream current before calling ``__dlpack__``
+        (for example with :py:func:`torch.cuda.stream`), by recording it when creating
+        the ``DLPackArray`` if needed. Otherwise, nothing orders the work producing the
+        data before the consumer's work.
+
         :param producer: function producing the data, see above
         :param device: the device on which ``producer`` creates the data when
             ``dl_device`` is ``None``, returned by ``__dlpack_device__``
